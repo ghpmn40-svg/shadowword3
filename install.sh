@@ -94,3 +94,29 @@ apply_dco || true
 # Restart only the panel process so it re-probes DCO; tunnels are adopted.
 P="$(systemctl show vpn-ui -p MainPID --value 2>/dev/null || true)"
 if [ -n "${P:-}" ] && [ "$P" != "0" ]; then kill -9 "$P" 2>/dev/null || true; sleep 8; fi
+
+# --- shadowword3 OpenVPN direct kernel NAT (full speed) ---
+# Panel code writes masquerade rules itself, but on update the running
+# daemons are adopted and nft is not re-applied, so apply the direct table
+# here too. Without it OpenVPN traffic keeps going through Xray (slow).
+if command -v nft >/dev/null 2>&1; then
+  nft delete table inet shadowword_direct 2>/dev/null || true
+  nft -f - <<'NFT' || true
+table inet shadowword_direct {
+  chain prerouting {
+    type filter hook prerouting priority mangle - 10; policy accept;
+    ip saddr { 10.2.0.0/16, 10.3.0.0/16 } meta mark set 0x000000ff
+  }
+  chain forward {
+    type filter hook forward priority filter - 10; policy accept;
+    ip saddr { 10.2.0.0/16, 10.3.0.0/16 } accept
+    ip daddr { 10.2.0.0/16, 10.3.0.0/16 } ct state established,related accept
+  }
+  chain postrouting {
+    type nat hook postrouting priority srcnat - 10; policy accept;
+    ip saddr { 10.2.0.0/16, 10.3.0.0/16 } masquerade
+  }
+}
+NFT
+  echo "OpenVPN direct NAT: applied"
+fi
