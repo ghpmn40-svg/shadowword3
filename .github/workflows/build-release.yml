@@ -10,7 +10,7 @@ on:
       tag:
         description: Release tag to create
         required: true
-        default: v1.9.4-fix5
+        default: v1.9.4-fix6
   push:
     tags:
       - "v*"
