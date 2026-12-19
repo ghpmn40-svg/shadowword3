@@ -54,7 +54,7 @@ type OpenVpnService struct {
 // path, which is enough for the UDP/IP/OpenVPN headers plus the common paths that are not
 // really 1500 (PPPoE 1492, DS-Lite, a carrier tunnel). See the mssfix line in
 // genServerConfig for why this is a clamp on the OUTER size rather than a smaller tun-mtu.
-const ovpnMaxMssfix = 1400
+const ovpnMaxMssfix = 1200
 
 type openvpnSettings struct {
 	UdpEnable     *bool  `json:"udpEnable"` // nil == enabled (back-compat with pre-toggle inbounds)
@@ -195,6 +195,22 @@ func (s *OpenVpnService) hasDCO() bool {
 		ovpnHasDco = strings.Contains(string(out), "[DCO]")
 	})
 	return ovpnHasDco
+}
+
+// dcoAvailable reports whether DCO will actually engage: the binary has it
+// compiled in and the kernel module is loaded. The installer sets both up
+// (distro openvpn + openvpn-dco-dkms); without them the panel silently
+// stays on the bundled userspace daemon.
+func (s *OpenVpnService) dcoAvailable() bool {
+	if !s.hasDCO() {
+		return false
+	}
+	for _, m := range []string{"/sys/module/ovpn", "/sys/module/ovpn_dco_v2", "/sys/module/ovpn_dco"} {
+		if _, err := os.Stat(m); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // parseOvpnCiphers adds every cipher token from `openvpn --show-ciphers` output
@@ -745,8 +761,13 @@ func (s *OpenVpnService) buildServerConfig(inbound *model.Inbound, settings *ope
 		dns2 = "8.8.4.4"
 	}
 	mtu := settings.Mtu
-	if mtu == 0 {
-		mtu = 1500
+	if mtu == 0 || mtu > 1280 {
+		// 1280 inner MTU: clients usually arrive through a relay tunnel
+		// (path MTU ~1400), and a 1400/1500 inner MTU makes every full-size
+		// packet fragment inside that tunnel, which destroys throughput.
+		// Debugged live 2026-12-20: speed was terrible on both transports
+		// until tun-mtu dropped to 1280 with mssfix 1200.
+		mtu = 1280
 	}
 
 	tunDev := fmt.Sprintf("tun-ovpn-%d-%s", id, proto[:1])
@@ -865,14 +886,33 @@ func (s *OpenVpnService) buildServerConfig(inbound *model.Inbound, settings *ope
 			}
 		}
 	}
+	// DCO (UDP only, kernel data channel) accepts AEAD ciphers only; a CBC
+	// entry or fallback would silently disable offload for every client.
+	// Restrict the list when DCO will engage, like the Rebecca panel does.
+	useDCO := proto == "udp" && !settings.ClientToClient && s.dcoAvailable()
+	if useDCO {
+		aead := ciphers[:0]
+		for _, c := range ciphers {
+			if strings.HasSuffix(c, "-GCM") || c == "CHACHA20-POLY1305" {
+				aead = append(aead, c)
+			}
+		}
+		if len(aead) > 0 {
+			ciphers = aead
+		} else {
+			useDCO = false
+		}
+	}
 	_, legacyOK := s.cipherSupport()
-	if legacyOK && needsLegacyProvider(ciphers) {
+	if legacyOK && !useDCO && needsLegacyProvider(ciphers) {
 		b.WriteString("providers legacy default\n")
 	}
 	b.WriteString(fmt.Sprintf("data-ciphers %s\n", strings.Join(ciphers, ":")))
-	if cbc := firstCbcCipher(ciphers); cbc != "" {
-		// Old clients (no cipher negotiation) end up on the preferred CBC cipher.
-		b.WriteString(fmt.Sprintf("data-ciphers-fallback %s\n", cbc))
+	if !useDCO {
+		if cbc := firstCbcCipher(ciphers); cbc != "" {
+			// Old clients (no cipher negotiation) end up on the preferred CBC cipher.
+			b.WriteString(fmt.Sprintf("data-ciphers-fallback %s\n", cbc))
+		}
 	}
 	b.WriteString(fmt.Sprintf("cipher %s\n", ciphers[0]))
 	b.WriteString("auth SHA256\n")
@@ -882,7 +922,13 @@ func (s *OpenVpnService) buildServerConfig(inbound *model.Inbound, settings *ope
 	b.WriteString(fmt.Sprintf("auth-user-pass-verify \"%s openvpn-auth %d\" via-file\n", binaryPath, id))
 	b.WriteString(fmt.Sprintf("client-connect \"%s openvpn-connect %d\"\n", binaryPath, id))
 	b.WriteString(fmt.Sprintf("client-disconnect \"%s openvpn-disconnect %d\"\n", binaryPath, id))
-	b.WriteString("keepalive 10 120\n")
+	if useDCO {
+		// Rebecca-style longer restart window: fewer false disconnects
+		// under load now that the kernel carries the data channel.
+		b.WriteString("keepalive 10 300\n")
+	} else {
+		b.WriteString("keepalive 10 120\n")
+	}
 	b.WriteString("persist-key\n")
 	b.WriteString("persist-tun\n")
 	b.WriteString(fmt.Sprintf("status /var/run/openvpn/status-%d-%s.log 5\n", id, proto))

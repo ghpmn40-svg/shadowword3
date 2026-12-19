@@ -16,8 +16,48 @@ import (
 	"github.com/mhsanaei/3x-ui/v2/logger"
 )
 
+var (
+	dcoOpenvpnOnce sync.Once
+	dcoOpenvpnPath string
+)
+
+// systemDCOOpenvpn returns the distro openvpn when it was built with Data
+// Channel Offload and the kernel DCO module is loaded. DCO moves the data
+// channel into the kernel (the Rebecca panel approach) and is several times
+// faster than the bundled userspace build, especially on CPUs without
+// AES-NI. Empty when unavailable; callers fall back to the bundled daemon.
+func systemDCOOpenvpn() string {
+	dcoOpenvpnOnce.Do(func() {
+		module := false
+		for _, m := range []string{"/sys/module/ovpn", "/sys/module/ovpn_dco_v2", "/sys/module/ovpn_dco"} {
+			if _, err := os.Stat(m); err == nil {
+				module = true
+				break
+			}
+		}
+		if !module {
+			return
+		}
+		for _, p := range []string{"/usr/sbin/openvpn", "/usr/bin/openvpn", "/sbin/openvpn"} {
+			out, err := exec.Command(p, "--version").CombinedOutput()
+			if err == nil && strings.Contains(string(out), "[DCO]") {
+				dcoOpenvpnPath = p
+				return
+			}
+		}
+	})
+	return dcoOpenvpnPath
+}
+
 // daemonBin resolves a bundled daemon (preferred) or a host binary from PATH.
+// OpenVPN is the exception: a distro build with DCO plus the loaded kernel
+// module beats the bundled userspace build, so it wins when present.
 func daemonBin(name string) string {
+	if name == "openvpn" {
+		if p := systemDCOOpenvpn(); p != "" {
+			return p
+		}
+	}
 	if p := backend.DaemonPath(name); p != "" {
 		return p
 	}
