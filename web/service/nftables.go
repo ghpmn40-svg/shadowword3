@@ -568,11 +568,13 @@ func (s *NftService) ApplyNftRules() error {
 	b.WriteString("add chain ip vpn prerouting { type filter hook prerouting priority mangle; policy accept; }\n")
 	b.WriteString("add chain ip vpn postrouting { type filter hook postrouting priority mangle; policy accept; }\n")
 	b.WriteString("add chain ip vpn input { type filter hook input priority filter; policy accept; }\n")
+	b.WriteString("add chain ip vpn nat_postrouting { type nat hook postrouting priority srcnat; policy accept; }\n")
 
 	// Flush only static chains (accounting chains are dynamic, never flushed)
 	b.WriteString("flush chain ip vpn prerouting\n")
 	b.WriteString("flush chain ip vpn postrouting\n")
 	b.WriteString("flush chain ip vpn input\n")
+	b.WriteString("flush chain ip vpn nat_postrouting\n")
 
 	// Accounting jumps (must be before TPROXY so packets are counted before accept).
 	//
@@ -764,11 +766,16 @@ func (s *NftService) ApplyNftRules() error {
 		b.WriteString("add rule ip vpn input udp dport 1701 drop\n")
 	}
 
-	// OpenVPN TPROXY rules — redirect client traffic into Xray (like L2TP/PPTP)
-	// instead of NAT'ing it straight to the internet, so OpenVPN users obey the
-	// panel's routing/outbounds. UDP clients live in 10.2.{id}.0/24 and TCP in
-	// 10.3.{id}.0/24; each enabled transport is TPROXY'd to the inbound's shared
-	// dokodemo port.
+	// OpenVPN direct NAT rules (shadowword3 fix6) — client traffic is
+	// masqueraded straight to the internet by the kernel instead of being
+	// TPROXY'd through Xray. Debugged live 2026-12-20: the Xray userspace
+	// hop destroyed throughput on the high-latency relay path (speed was
+	// terrible on both transports with DCO already active); direct kernel
+	// forwarding made it fast immediately, and a newly created user passes
+	// traffic with no routing sync needed at all. Trade-off: panel routing
+	// rules/outbounds no longer apply to OpenVPN traffic. Accounting jumps
+	// above still count every packet. UDP clients live in 10.2.{id}.0/24
+	// and TCP in 10.3.{id}.0/24.
 	for _, inbound := range ovpnInbounds {
 		if !inbound.Enable {
 			continue
@@ -777,17 +784,13 @@ func (s *NftService) ApplyNftRules() error {
 		if err != nil {
 			continue
 		}
-		port := ovpn.GetTproxyPort(inbound)
 		srcs := ovpnCIDRs(inbound, settings)
-		// Client-to-client gate before TPROXY. OpenVPN's own `client-to-client`
-		// directive only routes within one transport's instance, so these rules
-		// also cover UDP<->TCP peers and, crucially, DROP inter-client traffic
-		// when the toggle is off (the directive alone can't, since Xray would
-		// still bridge the two clients).
+		// Client-to-client gate. OpenVPN's own `client-to-client` directive
+		// only routes within one transport's instance, so these rules also
+		// cover UDP<->TCP peers and DROP inter-client traffic when off.
 		writeClientToClientRules(&b, srcs, settings.ClientToClient)
 		for _, src := range srcs {
-			b.WriteString(fmt.Sprintf("add rule ip vpn prerouting ip saddr %s meta mark != 0xff ip protocol tcp tproxy to :%d meta mark set mark or 0x1 accept\n", src, port))
-			b.WriteString(fmt.Sprintf("add rule ip vpn prerouting ip saddr %s meta mark != 0xff ip protocol udp tproxy to :%d meta mark set mark or 0x1 accept\n", src, port))
+			b.WriteString(fmt.Sprintf("add rule ip vpn nat_postrouting ip saddr %s masquerade\n", src))
 		}
 	}
 
