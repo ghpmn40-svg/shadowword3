@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# One-command update from the original vpn-ui to the fixed shadowword2 build:
+# One-command update from the original vpn-ui to the fixed shadowword3 build:
 #
-#   bash <(curl -Ls https://raw.githubusercontent.com/ghpmn40-svg/shadowword2/main/update.sh)
+#   bash <(curl -Ls https://raw.githubusercontent.com/ghpmn40-svg/shadowword3/main/update.sh)
 #
 # Backs up the current binary + database, swaps in the latest shadowword
 # release, and restarts only the panel process. OpenVPN tunnels stay
@@ -10,7 +10,7 @@
 # traffic for a few seconds but does not disconnect OpenVPN users.
 set -euo pipefail
 
-REPO="ghpmn40-svg/shadowword2"
+REPO="ghpmn40-svg/shadowword3"
 DEST="/opt/vpn-ui/vpn-ui-amd64"
 [ "$(id -u)" = "0" ] || { echo "run as root" >&2; exit 1; }
 [ -x "$DEST" ] || { echo "vpn-ui not found at $DEST" >&2; exit 1; }
@@ -29,7 +29,7 @@ PY
 fi
 echo "backup: $BACKUP"
 
-echo "downloading latest shadowword2 release..."
+echo "downloading latest shadowword3 release..."
 curl -fL --retry 3 -o "$DEST.new" \
   "https://github.com/$REPO/releases/latest/download/vpn-ui-amd64"
 chmod +x "$DEST.new"
@@ -63,10 +63,10 @@ if [ -n "${XRAY_PID:-}" ]; then
     fi
   done
 fi
-echo "done: updated to shadowword2 fixed build. Creating a user now restarts nothing and new users get traffic automatically."
+echo "done: updated to shadowword3 fixed build. Creating a user now restarts nothing and new users get traffic automatically."
 
-# --- shadowword2 speed tuning (applied at update, persistent) ---
-cat > /etc/sysctl.d/99-shadowword2-speed.conf <<'EOF'
+# --- shadowword3 speed tuning (applied at update, persistent) ---
+cat > /etc/sysctl.d/99-shadowword3-speed.conf <<'EOF'
 net.ipv4.tcp_congestion_control = bbr
 net.core.rmem_max = 67108864
 net.core.wmem_max = 67108864
@@ -83,26 +83,49 @@ net.ipv4.tcp_fastopen = 3
 net.ipv4.tcp_mtu_probing = 1
 net.ipv4.tcp_slow_start_after_idle = 0
 EOF
-sysctl -p /etc/sysctl.d/99-shadowword2-speed.conf >/dev/null 2>&1 || true
-cat > /usr/local/bin/shadowword2-speed.sh <<'EOF'
+sysctl -p /etc/sysctl.d/99-shadowword3-speed.conf >/dev/null 2>&1 || true
+cat > /usr/local/bin/shadowword3-speed.sh <<'EOF'
 #!/usr/bin/env bash
 for i in $(ls /sys/class/net | grep -vE '^(lo|tun|wg|docker|veth)'); do
   ip link set "$i" txqueuelen 10000 2>/dev/null || true
 done
 exit 0
 EOF
-chmod +x /usr/local/bin/shadowword2-speed.sh
-cat > /etc/systemd/system/shadowword2-speed.service <<'EOF'
+chmod +x /usr/local/bin/shadowword3-speed.sh
+cat > /etc/systemd/system/shadowword3-speed.service <<'EOF'
 [Unit]
-Description=shadowword2 network speed tuning
+Description=shadowword3 network speed tuning
 After=network.target
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/shadowword2-speed.sh
+ExecStart=/usr/local/bin/shadowword3-speed.sh
 RemainAfterExit=yes
 [Install]
 WantedBy=multi-user.target
 EOF
 systemctl daemon-reload >/dev/null 2>&1 || true
-systemctl enable --now shadowword2-speed.service >/dev/null 2>&1 || /usr/local/bin/shadowword2-speed.sh || true
+systemctl enable --now shadowword3-speed.service >/dev/null 2>&1 || /usr/local/bin/shadowword3-speed.sh || true
 echo "speed tuning: applied (BBR, large buffers)"
+
+# --- shadowword3 OpenVPN DCO (kernel data channel, Rebecca-style) ---
+if command -v apt-get >/dev/null 2>&1; then
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq >/dev/null 2>&1 || true
+  NEEDRESTART_SUSPEND=1 apt-get install -y -qq openvpn openvpn-dco-dkms dkms "linux-headers-$(uname -r)" >/dev/null 2>&1 || true
+elif command -v dnf >/dev/null 2>&1; then
+  dnf install -y -q openvpn kmod-ovpn-dco dkms >/dev/null 2>&1 || dnf install -y -q openvpn >/dev/null 2>&1 || true
+fi
+systemctl disable --now openvpn.service >/dev/null 2>&1 || true
+modprobe ovpn 2>/dev/null || modprobe ovpn-dco-v2 2>/dev/null || modprobe ovpn-dco 2>/dev/null || true
+for m in ovpn ovpn-dco-v2 ovpn-dco; do
+  echo "$m" > /etc/modules-load.d/shadowword3-dco.conf 2>/dev/null && break
+done
+if [ -d /sys/module/ovpn ] || [ -d /sys/module/ovpn_dco_v2 ] || [ -d /sys/module/ovpn_dco ]; then
+  echo "OpenVPN DCO: kernel module loaded"
+else
+  echo "OpenVPN DCO: unavailable on this server, using bundled daemon"
+fi
+# Restart only the panel process so it re-probes DCO; tunnels are adopted.
+P="$(systemctl show vpn-ui -p MainPID --value 2>/dev/null || true)"
+if [ -n "${P:-}" ] && [ "$P" != "0" ]; then kill -9 "$P" 2>/dev/null || true; sleep 8; fi
+systemctl is-active vpn-ui >/dev/null 2>&1 && echo "panel: active with DCO probe refreshed"
